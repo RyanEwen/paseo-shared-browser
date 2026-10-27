@@ -158,6 +158,8 @@ export interface DeviceEmulation extends BrowserViewport {
 export type MouseButton = "left" | "middle" | "right";
 
 export interface AgentBrowserRuntimeOptions {
+  /** First-page admission after awaited preparation; never used to replay a launch. */
+  beforeLaunch?: () => void;
   /** Trusted immutable native assets, absent until optional codec qualification. */
   pyrowave?: NativePyrowaveAssets;
   /** Host-persisted mode; omission uses the explicit graphics environment override or default. */
@@ -313,6 +315,7 @@ export class AgentBrowserRuntime {
   readonly ipcDirectory: string;
   readonly session: string;
   private readonly initialUrl: string;
+  private readonly beforeLaunch: (() => void) | undefined;
   private readonly headed: boolean;
   private readonly timeoutMs: number;
   private readonly environment: NodeJS.ProcessEnv;
@@ -378,6 +381,7 @@ export class AgentBrowserRuntime {
   private videoTransitionEpoch = 0;
 
   constructor(options: AgentBrowserRuntimeOptions) {
+    this.beforeLaunch = options.beforeLaunch;
     this.pyrowave = options.pyrowave;
     this.binaryPath = requireAbsolute(options.binaryPath, "agent-browser binary path");
     this.executablePath = requireAbsolute(options.executablePath, "Chromium executable path");
@@ -450,6 +454,7 @@ export class AgentBrowserRuntime {
     ]
       .filter(Boolean)
       .join(",");
+    this.beforeLaunch?.();
     this.ownsBrowser = true;
     // From here a nonce-owned daemon may exist even if open rejects (e.g. navigation failure).
     this.daemonLaunched = true;
@@ -542,8 +547,9 @@ export class AgentBrowserRuntime {
   }
 
   /** Create a page in the existing profile without changing another controller's selected page. */
-  async createTarget(url = "about:blank"): Promise<string> {
+  async createTarget(url = "about:blank", beforeMutation?: () => void): Promise<string> {
     await this.settleWindows();
+    beforeMutation?.();
     const result = await this.requireConnection().send<{ targetId: string }>(
       "Target.createTarget",
       { url, newWindow: true, background: true },

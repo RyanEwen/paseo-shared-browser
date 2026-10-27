@@ -825,6 +825,7 @@ export class RuntimeSupervisor<Runtime extends RuntimeInstance = RuntimeInstance
       return result as unknown as JsonValue;
     }
     if (operation === "tabs.list") {
+      await this.ensureAgentViewer(binding);
       const listed = await this.browserPolicy.listTabs(binding.workspaceId!);
       return { ...listed, selectedTabId: binding.tabId };
     }
@@ -989,6 +990,11 @@ export class RuntimeSupervisor<Runtime extends RuntimeInstance = RuntimeInstance
         throw new RuntimeProtocolError("INVALID_REQUEST", "Agent tab changed during action");
       }
       binding.lastState = result.state;
+      if (binding.tabId !== (result.state.tabId ?? null)) {
+        binding.tabId = result.state.tabId ?? null;
+        binding.selectionRevision += 1;
+        this.saveAgentSelection(binding);
+      }
       binding.lastFrame = null;
       return result as unknown as JsonValue;
     } catch (error) {
@@ -1461,7 +1467,10 @@ export function resolveSupervisorPaths(
     paseoHome,
     "plugin-data",
     "shared-browser",
-    `supervisor-v${RUNTIME_PROTOCOL_VERSION}`,
+    // Keep the existing lock/socket namespace across wire revisions. A version
+    // mismatch must refuse connection, not launch a second supervisor alongside
+    // the old one with the same workspace profiles and Chromium sessions.
+    "supervisor-v2",
   );
   const socketId = createHash("sha256").update(root).digest("hex");
   const socket =

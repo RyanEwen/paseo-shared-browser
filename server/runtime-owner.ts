@@ -30,8 +30,6 @@ import {
 } from "./virtual-display";
 import { readRuntimeWaylandAssets } from "./wayland-assets";
 
-const DEFAULT_BROWSER_URL = "https://example.com/";
-
 interface OwnedRuntime {
   runtimeId: string;
   runtime: AgentBrowserRuntime;
@@ -46,6 +44,8 @@ interface OwnedRuntime {
   graphicsPreference: BrowserGraphicsPreference;
 }
 interface RuntimeOwnerOptions {
+  /** Recheck the explicit opener after launch preparation, immediately before native publication. */
+  beforeLaunch?: () => void;
   /** Trusted embedded prototype assets; no public request can supply native executable paths. */
   pyrowave?: NativePyrowaveAssets;
   initialUrl?: string;
@@ -193,13 +193,14 @@ export async function createRuntimeOwner(
       let runtime: AgentBrowserRuntime | null = null;
       try {
         const runtimeOptions: AgentBrowserRuntimeOptions = {
+          ...(options.beforeLaunch ? { beforeLaunch: options.beforeLaunch } : {}),
           graphicsMode,
           binaryPath,
           executablePath,
           profilePath: join(root, "profiles", hash),
           ipcDirectory,
           session: `ws-${hash.slice(0, 16)}`,
-          initialUrl: options.initialUrl ?? DEFAULT_BROWSER_URL,
+          initialUrl: options.initialUrl ?? "about:blank",
           headed: display ? true : (options.headed ?? false),
           nativeVideo: videoReady,
           nativeVideoAllowed: liveVideoEnabled,
@@ -222,18 +223,22 @@ export async function createRuntimeOwner(
           graphicsPreference,
         };
       } catch (error) {
-        let cleanupFailure: unknown = null;
+        const cleanupFailures: unknown[] = [];
         try {
           await runtime?.shutdown();
         } catch (failure) {
-          cleanupFailure = failure;
-        } finally {
-          await display?.stop();
+          cleanupFailures.push(failure);
         }
-        // An unconfirmed cleanup must not hide why creation failed.
-        if (cleanupFailure)
+        try {
+          await display?.stop();
+        } catch (failure) {
+          cleanupFailures.push(failure);
+        }
+        // Preserve every failure so the lazy owner refuses replacement while
+        // either Chromium or its private display may still be running.
+        if (cleanupFailures.length)
           throw new AggregateError(
-            [error, cleanupFailure],
+            [error, ...cleanupFailures],
             `Runtime creation failed (${error instanceof Error ? error.message : String(error)}) and its cleanup was not confirmed`,
           );
         throw error;
@@ -252,12 +257,16 @@ export async function createRuntimeOwner(
           url,
         }));
       }
-      if (operation === "tabs.create") {
+      if (operation === "tabs.create" || operation === "tabs.open") {
         const pages = (await orderedTargets(owned)).filter(
           (target) => !isPrintPreviewUrl(target.url),
         );
         if (pages.length >= MAX_BROWSER_TABS) throw new Error("Browser tab limit reached");
-        const targetId = await owned.runtime.createTarget();
+        beforeMutation?.();
+        const targetId = await owned.runtime.createTarget(
+          operation === "tabs.open" ? String(data.url) : "about:blank",
+          beforeMutation,
+        );
         owned.tabOrder.push(targetId);
         return { targetId };
       }

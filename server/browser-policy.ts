@@ -168,6 +168,8 @@ interface FrameObservation {
   observedAtMonotonicMs?: number;
 }
 interface BrowserSession {
+  /** An attached workspace with no selected content page; observation must not launch it. */
+  empty: boolean;
   agentPointer?: AgentPointerPresence;
   displayDemand?: ViewerDisplayDemand;
   key: string;
@@ -497,20 +499,40 @@ export class SessionManager {
   }
 
   /** A new page shares the workspace profile but does not change any viewer's selection. */
-  async createTab(viewerToken: string): Promise<{ tabId: string }> {
+  async createTab(
+    viewerToken: string,
+    url?: string,
+    beforeOpen?: () => void,
+  ): Promise<{ tabId: string }> {
     const session = this.requireViewer(viewerToken);
+    const assertCurrent = () => {
+      if (this.requireViewer(viewerToken) !== session || session.archived)
+        throw new Error("Browser viewer attachment changed before tab creation");
+      beforeOpen?.();
+    };
+    assertCurrent();
     const value = asRecord(
-      await this.client.requestWorkspace(session.workspaceId, "tabs.create", null),
+      await this.request(
+        session,
+        url === undefined ? "tabs.create" : "tabs.open",
+        url === undefined ? null : { url },
+        { runtimeId: session.runtimeId, assertCurrent },
+      ),
     );
     // The page now exists. A viewer lease that ended meanwhile must not read as a
     // pre-dispatch refusal, or a caller recovering from an expired viewer would create twice.
     let current = false;
     try {
-      current = this.requireViewer(viewerToken) === session && !session.archived;
+      assertCurrent();
+      current = true;
     } catch {
       current = false;
     }
-    if (!current) throw new Error("Browser viewer attachment changed during tab creation");
+    if (!current)
+      throw new RuntimeProtocolError(
+        "UNKNOWN_OUTCOME",
+        "Browser viewer attachment changed during tab creation; inspect tabs before another action",
+      );
     const tabId = browserTabSchema.shape.id.parse(value.targetId);
     return { tabId };
   }
@@ -570,6 +592,7 @@ export class SessionManager {
   async closeBrowser(input: CloseInput, onlyTabId?: string): Promise<{ closed: true }> {
     const session = this.requireViewer(input.viewerToken);
     const closing = this.serialize(session, async () => {
+      if (session.empty) throw new Error("Select a browser tab before closing the shared browser");
       this.requireController(session, input.viewerToken, input.controlToken);
       if (session.sessionId !== input.sessionId || session.runtimeId !== input.runtimeId)
         throw new Error("Browser session is stale");
@@ -716,6 +739,7 @@ export class SessionManager {
       // Reconcile native document identity before capturing and again before
       // issuing authority. A same-URL reload can invalidate the captured pixels.
       const before = await this.snapshotState(session, viewerToken);
+      if (session.empty) return { state: before, frame: null };
       if (before.error) throw this.metadataFailure(session, before.error);
       const inputGeneration = session.inputGeneration;
       const revision = session.frameRevision;
@@ -1053,6 +1077,11 @@ export class SessionManager {
     const session = this.requireViewer(input.viewerToken);
     return this.serialize(session, async () => {
       this.requireMutationAccess(session, input);
+      if (session.empty) {
+        if (input.action.kind !== "goto")
+          throw new Error("No page is open. Open a URL or new tab first.");
+        return this.openFromEmpty(session, input, normalizeBrowserUrl(input.action.url));
+      }
       await this.cancelGesture(session);
       const navigationGeneration = session.navigationGeneration;
       if (input.action.kind === "goto")
@@ -1074,6 +1103,47 @@ export class SessionManager {
       this.renewController(session, input.viewerToken);
       return { state: this.projectState(session, input.viewerToken) };
     });
+  }
+
+  /** Move only this empty viewer to its explicitly created page after all awaited startup work.
+   * Its lease and control must still be current; a published page is never replayed on refusal.
+   */
+  private async openFromEmpty(session: BrowserSession, input: NavigateInput, url: string) {
+    const assertCurrent = () => {
+      if (this.requireViewer(input.viewerToken) !== session || !session.empty || session.archived)
+        throw new Error("Browser viewer or selection changed during first page open");
+      this.requireMutationAccess(session, input);
+    };
+    const created = await this.createTab(input.viewerToken, url, assertCurrent);
+    try {
+      const page = await this.getOrCreateSession(
+        session.workspaceId,
+        created.tabId,
+        false,
+        assertCurrent,
+      );
+      return await this.serialize(page, async () => {
+        assertCurrent();
+        this.pruneExpired(page);
+        if (page.controller)
+          throw new Error("The new page is already controlled by another viewer");
+        const viewer = session.viewers.get(input.viewerToken)!;
+        page.viewers.set(input.viewerToken, viewer);
+        page.controller = session.controller;
+        session.controller = null;
+        session.viewers.delete(input.viewerToken);
+        this.viewerSessions.set(input.viewerToken, page);
+        this.invalidateFrames(session);
+        this.invalidateFrames(page);
+        this.renewController(page, input.viewerToken);
+        return { state: this.projectState(page, input.viewerToken) };
+      });
+    } catch {
+      throw new RuntimeProtocolError(
+        "UNKNOWN_OUTCOME",
+        "First page was opened but viewer publication changed; inspect tabs before another action",
+      );
+    }
   }
 
   /** Resize CSS layout under the control lease; panel following preserves device behavior and density. */
@@ -1172,6 +1242,7 @@ export class SessionManager {
   async domSnapshot(viewerToken: string) {
     const session = this.requireViewer(viewerToken);
     return this.serialize(session, async () => {
+      if (session.empty) throw new Error("No page is open. Open a URL or new tab first.");
       if (this.policyForViewer(session, viewerToken).kind !== "agent")
         throw new Error("Agent viewer required");
       this.heartbeatViewer(session, viewerToken);
@@ -1684,6 +1755,7 @@ export class SessionManager {
     workspaceId: string,
     tabId?: string,
     replaceLost = false,
+    beforePageMutation?: () => void,
   ): Promise<BrowserSession> {
     if (this.archived.has(workspaceId)) throw new Error("Workspace was archived");
     const closing = this.sessionClosures.get(workspaceId);
@@ -1692,7 +1764,29 @@ export class SessionManager {
     const existing = [...this.sessions.values()].find(
       (session) => session.workspaceId === workspaceId && (!tabId || session.tabId === tabId),
     );
-    if (existing) return existing;
+    if (existing) {
+      if (existing.empty && !existing.runtimeLost && !tabId) {
+        // Another viewer may have explicitly opened a page since this empty
+        // attachment was created. New attachments use normal page discovery;
+        // existing empty viewers keep their independent selection.
+        let targets: JsonValue;
+        try {
+          targets = await this.request(existing, "tabs.list", null);
+        } catch (error) {
+          if (existing.runtimeLost) return existing;
+          throw error;
+        }
+        if (Array.isArray(targets) && targets.length) {
+          const target = asRecord(targets[0]!);
+          return this.getOrCreateSession(
+            workspaceId,
+            browserTabSchema.shape.id.parse(target.targetId),
+            replaceLost,
+          );
+        }
+      }
+      return existing;
+    }
 
     // The launch page has no known target ID until identity returns. Wait for
     // another first attachment before deciding whether this target needs a
@@ -1702,13 +1796,13 @@ export class SessionManager {
     )?.[1];
     if (workspaceCreation) {
       await workspaceCreation.catch(() => undefined);
-      return this.getOrCreateSession(workspaceId, tabId, replaceLost);
+      return this.getOrCreateSession(workspaceId, tabId, replaceLost, beforePageMutation);
     }
     const key = tabId ? `${workspaceId}/${tabId}` : workspaceId;
     if (this.sessions.size + this.sessionCreations.size >= this.maxSessions)
       throw new Error(`Shared browser session limit (${this.maxSessions}) reached`);
     const lifecycleGeneration = this.lifecycleGeneration;
-    const creation = this.createSession(workspaceId, key, tabId, replaceLost);
+    const creation = this.createSession(workspaceId, key, tabId, replaceLost, beforePageMutation);
     this.sessionCreations.set(key, creation);
     try {
       const session = await creation;
@@ -1733,6 +1827,7 @@ export class SessionManager {
     key: string,
     requestedTabId?: string,
     replaceLost = false,
+    beforePageMutation?: () => void,
   ): Promise<BrowserSession> {
     let runtimeId: string | null = null;
     try {
@@ -1745,16 +1840,24 @@ export class SessionManager {
       const tabId =
         requestedTabId ?? (typeof identity.targetId === "string" ? identity.targetId : null);
       const userAgent = boundedText(String(identity.userAgent ?? "Chromium"), 512);
-      await this.client.requestWorkspace(workspaceId, "emulate", {
-        ...DEFAULT_VIEWPORT,
-        deviceScaleFactor: 1,
-        mobile: false,
-        touch: false,
-        // Reapplying even the native UA string would suppress Chromium's client hints.
-        userAgent: "",
-        platform: "",
-        ...(tabId ? { targetId: tabId } : {}),
-      });
+      const empty = identity.empty === true;
+      if (empty && requestedTabId) throw new Error("Browser tab is no longer available");
+      if (!empty)
+        await this.client.requestWorkspace(
+          workspaceId,
+          "emulate",
+          {
+            ...DEFAULT_VIEWPORT,
+            deviceScaleFactor: 1,
+            mobile: false,
+            touch: false,
+            // Reapplying even the native UA string would suppress Chromium's client hints.
+            userAgent: "",
+            platform: "",
+            ...(tabId ? { targetId: tabId } : {}),
+          },
+          beforePageMutation ? { runtimeId, assertCurrent: beforePageMutation } : undefined,
+        );
       const state = asRecord(
         await this.client.requestWorkspace(
           workspaceId,
@@ -1763,6 +1866,7 @@ export class SessionManager {
         ),
       );
       return {
+        empty,
         key,
         workspaceId,
         tabId,
@@ -1835,6 +1939,13 @@ export class SessionManager {
     guard?: BrowserRuntimeMutationGuard,
   ): Promise<JsonValue> {
     if (session.archived) throw new Error("Workspace was archived");
+    if (
+      session.empty &&
+      !["tabs.list", "tabs.create", "tabs.open", "screencast.stop", "video.stop"].includes(
+        operation,
+      )
+    )
+      throw new Error("No page is open. Open a URL or new tab first.");
     const data = input && typeof input === "object" && !Array.isArray(input) ? input : {};
     return this.client
       .requestWorkspace(
@@ -1848,7 +1959,10 @@ export class SessionManager {
           // The workspace's single browser is gone, so every page session of it is gone.
           session.runtimeLost = true;
           for (const candidate of this.sessions.values())
-            if (candidate.workspaceId === session.workspaceId) candidate.runtimeLost = true;
+            if (candidate.workspaceId === session.workspaceId) {
+              candidate.runtimeLost = true;
+              candidate.error = boundedText(error.message, 2048);
+            }
         }
         throw error;
       });
@@ -2395,6 +2509,7 @@ export class SessionManager {
   }
 
   private async refreshPageMetadata(session: BrowserSession, timeoutMs?: number): Promise<void> {
+    if (session.empty) return;
     const raw = asRecord(
       await this.request(session, "state", timeoutMs === undefined ? null : { timeoutMs }),
     );
@@ -2421,6 +2536,7 @@ export class SessionManager {
   ): Promise<BrowserState> {
     this.pruneExpired(session);
     if (!session.viewers.has(viewerToken)) throw new Error("Viewer token is invalid or expired");
+    if (session.empty && session.runtimeLost) return this.projectState(session, viewerToken);
     try {
       await this.refreshPageMetadata(session, timeoutMs);
       session.error = null;
@@ -2436,6 +2552,8 @@ export class SessionManager {
     if (!session.viewers.has(viewerToken)) throw new Error("Viewer token is invalid or expired");
     const controller = session.controller;
     const controllerViewer = controller ? session.viewers.get(controller.viewerToken) : null;
+    let status: BrowserState["status"] = session.empty ? "empty" : "ready";
+    if (session.error) status = "error";
     return {
       sessionId: session.sessionId,
       workspaceId: session.workspaceId,
@@ -2443,7 +2561,7 @@ export class SessionManager {
       ...(session.tabId ? { tabId: session.tabId } : {}),
       runtimeCreatedAt: session.runtimeCreatedAt,
       bridgeEpoch: session.bridgeEpoch,
-      status: session.error ? "error" : "ready",
+      status,
       url: session.lastUrl,
       title: session.lastTitle,
       canGoBack: session.canGoBack,

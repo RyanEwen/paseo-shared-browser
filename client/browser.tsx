@@ -525,7 +525,7 @@ export function SharedBrowserPanel({
     videoCodec: preferences.videoCodec,
     pyrowaveBitrate: preferences.pyrowaveBitrate,
     state: () => stateRef.current,
-    active: active && useLiveVideo,
+    active: active && useLiveVideo && state !== null && state.status !== "empty",
     viewerToken,
     quality: "high",
     bitrate: preferences.videoBitrate,
@@ -566,7 +566,11 @@ export function SharedBrowserPanel({
     refreshCapture,
     retryFrameCapture,
   } = useBrowserImageCapture({
-    active: active && (!useLiveVideo || !video.supported || video.active),
+    active:
+      active &&
+      state !== null &&
+      state.status !== "empty" &&
+      (!useLiveVideo || !video.supported || video.active),
     viewerToken,
     quality: preferences.captureQuality,
     activeInput,
@@ -1589,8 +1593,10 @@ export function SharedBrowserPanel({
   if (tabCloseConfirmation?.scope === "last-tab") closeTabLabel = "Close browser";
   if (tabMutationPending) closeTabLabel = "Closing…";
 
-  const statusLabel =
-    state?.status === "ready" ? "Ready" : state?.status === "error" ? "Error" : "Starting";
+  let statusLabel = "Starting";
+  if (state?.status === "empty") statusLabel = "No pages";
+  else if (state?.status === "ready") statusLabel = "Ready";
+  else if (state?.status === "error") statusLabel = "Error";
   const activeDevicePreset = state?.devicePresetId
     ? DEVICE_PRESETS.find(({ id }) => id === state.devicePresetId)
     : null;
@@ -1787,7 +1793,7 @@ export function SharedBrowserPanel({
           theme={theme}
           label="Reload"
           icon="RotateCw"
-          disabled={!viewerToken || anyMutationPending}
+          disabled={!viewerToken || state?.status === "empty" || anyMutationPending}
           onPress={() =>
             requestControlled("reload the page", () =>
               controlledActionsRef.current?.navigate("reload"),
@@ -1966,7 +1972,14 @@ export function SharedBrowserPanel({
               pointerEvents={liveInputEnabled ? "auto" : "none"}
               style={interactionStyle}
             />
-          ) : video.front ? null : imageError ? (
+          ) : video.front ? null : state?.status === "empty" ? (
+            <CanvasPlaceholder
+              styles={styles}
+              theme={theme}
+              title="No pages open"
+              detail="Enter a URL or open a new tab to start browsing."
+            />
+          ) : imageError ? (
             <CanvasPlaceholder
               styles={styles}
               theme={theme}
@@ -2438,7 +2451,7 @@ export function SharedBrowserPanel({
             },
           }}
           closeBrowser={{
-            disabled: !viewerToken || anyMutationPending,
+            disabled: !viewerToken || state?.status === "empty" || anyMutationPending,
             onPress: () => {
               closeToolbarMenu(false);
               requestControlled("close the shared browser", () =>

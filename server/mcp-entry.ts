@@ -112,7 +112,7 @@ async function main(): Promise<void> {
     "shared_browser_open",
     {
       description:
-        "Explicitly start or reopen this agent's workspace browser and reconnect. Reuses an already running profile and tabs without navigation or control takeover. A previously closed browser starts a new runtime; unsaved drafts from a stopped runtime cannot be recovered.",
+        "Explicitly open or reopen this agent's workspace and reconnect. An empty workspace stays empty until navigate or tab_open creates a page. Reuses existing tabs without navigation or control takeover. Saved site data is retained; drafts from a stopped runtime cannot be recovered.",
       inputSchema: z.object({}),
       annotations: {
         readOnlyHint: false,
@@ -127,7 +127,7 @@ async function main(): Promise<void> {
     "shared_browser_status",
     {
       description:
-        "Read the current shared browser state and effective agent timing policy. Agent screenshots last one minute; agent viewer/control idle budgets are five minutes, with immediate human takeover.",
+        "Read workspace browser state without creating a page or launching Chromium. Empty workspaces report status empty; use navigate with a URL or tab_open for the first page. Agent screenshots last one minute; viewer/control idle budgets are five minutes, with immediate human takeover.",
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, idempotentHint: true },
     },
