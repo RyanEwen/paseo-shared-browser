@@ -12,7 +12,8 @@ import { resolveSupervisorPaths, startSupervisorServer } from "../server/supervi
 import { SupervisorClient } from "../server/supervisor-client";
 import type { BrowserState } from "../shared/browser";
 
-it("uses actual MCP tools for a screenshot-free form and fences replaced documents/tabs", async () => {
+/** Run form and slow-handler scenarios through the same real MCP/supervisor browser. */
+async function runDomSmoke(scenario: "form" | "slow") {
   if (
     !process.env.PASEO_SHARED_BROWSER_AGENT_BROWSER_BINARY ||
     !process.env.PASEO_SHARED_BROWSER_CHROMIUM_EXECUTABLE
@@ -22,7 +23,38 @@ it("uses actual MCP tools for a screenshot-free form and fences replaced documen
   const fixture = createServer((req, res) => {
     const url = new URL(req.url!, "http://localhost");
     res.setHeader("Content-Type", "text/html");
-    if (url.pathname === "/done") {
+    if (url.pathname === "/slow") {
+      res.end(`<!doctype html><title>Slow application handlers</title>
+      <button id="mount">Mount editor</button>
+      <button id="long" data-invocations="0">Long action</button>
+      <label>Text<input id="field"></label>
+      <pre id="trace">[]</pre>
+      <script>
+        function slow(label, workMs = 2200) {
+          const trace = [];
+          const record = message => {
+            trace.push(message);
+            document.querySelector('#trace').textContent = JSON.stringify(trace);
+          };
+          record(label + ':start');
+          queueMicrotask(() => record(label + ':microtask'));
+          Promise.resolve().then(() => record(label + ':promise'));
+          const deadline = performance.now() + workMs;
+          while (performance.now() < deadline) {}
+          record(label + ':end');
+        }
+        // A click can return before its queued application work finishes. The
+        // inspector deadline used to kill this checkpoint while acknowledging it.
+        document.querySelector('#mount').addEventListener('click', () => {
+          queueMicrotask(() => slow('mount'));
+        });
+        document.querySelector('#field').addEventListener('input', () => slow('input'));
+        document.querySelector('#long').addEventListener('click', event => {
+          event.currentTarget.dataset.invocations++;
+          queueMicrotask(() => slow('long', 16200));
+        });
+      </script>`);
+    } else if (url.pathname === "/done") {
       submitted = `${url.searchParams.get("name")}:${url.searchParams.get("plan")}`;
       res.end("<title>Done</title><h1>Submitted</h1>");
     } else if (url.pathname === "/large") {
@@ -45,7 +77,9 @@ it("uses actual MCP tools for a screenshot-free form and fences replaced documen
   const origin = `http://127.0.0.1:${address.port}`;
   const home = await mkdtemp(join(tmpdir(), "shared-browser-dom-smoke-"));
   vi.stubEnv("PASEO_HOME", home);
-  const owner = await createRuntimeOwner({ initialUrl: origin });
+  const owner = await createRuntimeOwner({
+    initialUrl: `${origin}/${scenario === "slow" ? "slow" : ""}`,
+  });
   let frames = 0;
   const running = await startSupervisorServer(
     {
@@ -96,6 +130,65 @@ it("uses actual MCP tools for a screenshot-free form and fences replaced documen
       snap.entries.find(
         (entry: { name: string; role: string }) => entry.name === name && entry.role !== "label",
       ).ref;
+    if (scenario === "slow") {
+      await call("acquire_control");
+      await call("click", {
+        snapshotId: snapshot.snapshotId,
+        ref: ref(snapshot, "Mount editor"),
+      });
+      const trace = async () => {
+        const reply = await call("evaluate", {
+          snapshotId: snapshot.snapshotId,
+          expression: "document.querySelector('#trace').textContent",
+        });
+        return JSON.parse(JSON.parse(reply.result.json));
+      };
+      expect(await trace()).toEqual([
+        "mount:start",
+        "mount:end",
+        "mount:microtask",
+        "mount:promise",
+      ]);
+      await call("fill", {
+        snapshotId: snapshot.snapshotId,
+        ref: ref(snapshot, "Text"),
+        text: "9",
+      });
+      expect(await trace()).toEqual([
+        "input:start",
+        "input:end",
+        "input:microtask",
+        "input:promise",
+      ]);
+      // Cross the native input response budget. The tool must report uncertainty,
+      // while the original page finishes once without losing its remaining jobs.
+      await expect(
+        call("click", { snapshotId: snapshot.snapshotId, ref: ref(snapshot, "Long action") }),
+      ).rejects.toThrow("mutation outcome is unknown");
+      const recovered = await call("snapshot");
+      const afterTimeout = await call("evaluate", {
+        snapshotId: recovered.snapshotId,
+        expression:
+          "({trace:document.querySelector('#trace').textContent, invocations:document.querySelector('#long').getAttribute('data-invocations')})",
+      });
+      expect(JSON.parse(afterTimeout.result.json)).toEqual({
+        trace: JSON.stringify(["long:start", "long:end", "long:microtask", "long:promise"]),
+        invocations: "1",
+      });
+      await call("fill", {
+        snapshotId: recovered.snapshotId,
+        ref: ref(recovered, "Text"),
+        text: "still usable",
+      });
+      expect(
+        await call("evaluate", {
+          snapshotId: recovered.snapshotId,
+          expression: "document.querySelector('#field').value",
+        }),
+      ).toMatchObject({ result: { json: '"still usable"' } });
+      expect(frames).toBe(0);
+      return;
+    }
     await expect(
       call("fill", { snapshotId: snapshot.snapshotId, ref: ref(snapshot, "Name"), text: "Ada" }),
     ).rejects.toThrow();
@@ -264,8 +357,21 @@ it("uses actual MCP tools for a screenshot-free form and fences replaced documen
     await mcp.close();
     admin.disconnect();
     await running.close();
+    fixture.closeAllConnections();
     await new Promise<void>((resolve) => fixture.close(() => resolve()));
     await rm(home, { recursive: true, force: true });
     vi.unstubAllEnvs();
   }
-}, 60_000);
+}
+
+it(
+  "uses actual MCP tools for a screenshot-free form and fences replaced documents/tabs",
+  () => runDomSmoke("form"),
+  60_000,
+);
+
+it(
+  "DOM scheduling preserves application microtasks after slow element actions",
+  () => runDomSmoke("slow"),
+  60_000,
+);

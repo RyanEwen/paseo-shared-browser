@@ -60,6 +60,33 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 describe("runtime-owned live input", () => {
+  it.each([
+    { requested: "Enter", key: "Enter", code: "Enter", text: "\r", virtualKey: 13 },
+    { requested: "Space", key: " ", code: "Space", text: " ", virtualKey: 32 },
+  ])("discrete activation publishes native $requested edges", async (expected) => {
+    const state = fixture();
+    await state.begin("discrete-activation");
+    await state.runtime.keyDown(expected.requested, expected.requested, "discrete-activation");
+    await state.runtime.keyUp(expected.requested, expected.requested, "discrete-activation");
+    await state.runtime.endLiveInput("discrete-activation");
+    const packets = state.calls.filter((call) => call.method === "Input.dispatchKeyEvent");
+    expect(packets).toHaveLength(2);
+    expect(packets[0]?.params).toMatchObject({
+      type: "keyDown",
+      key: expected.key,
+      code: expected.code,
+      text: expected.text,
+      windowsVirtualKeyCode: expected.virtualKey,
+    });
+    expect(packets[1]?.params).toMatchObject({
+      type: "keyUp",
+      key: expected.key,
+      code: expected.code,
+      windowsVirtualKeyCode: expected.virtualKey,
+    });
+    expect(packets[1]?.params).not.toHaveProperty("text");
+  });
+
   it("releases a discrete unknown-down only on its captured original page", async () => {
     const state = fixture();
     await state.begin("internal-discrete");
@@ -85,7 +112,7 @@ describe("runtime-owned live input", () => {
       state.calls
         .filter((entry) => entry.method === "Input.dispatchKeyEvent")
         .map((entry) => entry.params.type),
-    ).toEqual(["keyDown", "keyUp"]);
+    ).toEqual(["rawKeyDown", "keyUp"]);
     expect(replacementCalls).toEqual([]);
   });
 

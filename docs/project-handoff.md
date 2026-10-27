@@ -20,6 +20,8 @@ The [focus investigation](page-focus-investigation.md) records Linux Chrome 155 
 
 ## Frame freshness and error recovery
 
+Semantic element actions must not pass a V8 execution deadline. Chromium's deadline includes the application microtask checkpoint and can discard React's queued work after the action already computed a successful acknowledgement. Use the native-input CDP response wait instead; an expired response is an unknown outcome, never permission to terminate the page or replay the action. Bounded snapshot/inspection execution and all control/document/element fences remain separate. Element actions need no frame receipt; screenshot-coordinate input still uses its own freshness policy. The [DOM scheduling investigation](dom-scheduling-investigation.md) records the exact failure, correction and qualification limits.
+
 Healthy empty video reads cannot renew painted-frame input authority. The existing 2.5-second watchdog requests fresh image/video pixels before the human five-second receipt expires, keeping old video visible only until the exact replacement decodes. Do not extend frame TTLs, relabel source timestamps or replay clicks to hide freshness failures. The [frame investigation](stale-frame-investigation.md) records the exact age5126 reproduction, layered native/policy/mounted proofs and unresolved live capture trigger.
 
 Notices are dismissible per occurrence and panel scope. Relevant successful actions clear only the failure they observed at publication; old success must never hide a newer failure. Dismissal changes presentation only. Native passkey chooser capture/input remains a separate pending decision; focus admission alone does not qualify complete passkey interaction.
